@@ -6,7 +6,13 @@
         <p class="page-desc">{{ meta.desc }}</p>
       </div>
       <div class="page-actions">
-        <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
+        <button
+          v-if="!meta.readOnly"
+          class="btn primary"
+          data-testid="open-create"
+          type="button"
+          @click="openCreate"
+        >
           登记{{ meta.entity }}
         </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows">
@@ -50,16 +56,19 @@
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
-            <button
-              v-for="action in meta.actions"
-              :key="action"
-              class="link"
-              type="button"
-              :data-testid="`action-${row.id}-${action}`"
-              @click="runAction(action, row)"
-            >
-              {{ action }}
-            </button>
+            <template v-if="!meta.readOnly">
+              <button
+                v-for="action in meta.actions"
+                :key="action"
+                class="link"
+                type="button"
+                :data-testid="`action-${row.id}-${action}`"
+                @click="openAction(action, row)"
+              >
+                {{ action }}
+              </button>
+            </template>
+            <span v-else class="muted-text">系统生成</span>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -75,7 +84,7 @@
         <h3>登记{{ meta.entity }}</h3>
         <label v-for="field in meta.fields" :key="field" class="create-field">
           <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
+          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="requiredFieldSet.has(field)" />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
@@ -84,6 +93,38 @@
           </button>
         </div>
       </form>
+    </div>
+
+    <div v-if="actionDialog.show" class="modal-backdrop" data-testid="action-modal">
+      <form class="modal" @submit.prevent="submitAction">
+        <h3>{{ actionDialog.action }} · {{ actionDialog.row?.[meta.fields[0]] }}</h3>
+        <p class="modal-hint">
+          当前状态：{{ actionDialog.row?.status }}
+          <template v-if="actionDialog.action === '记录数据'">
+            ；提交后将按仪器编号核验证书并生成仪器使用核验回执
+          </template>
+        </p>
+        <label v-for="field in actionFields" :key="field" class="create-field">
+          <span>{{ field }}</span>
+          <input
+            v-model="actionValues[field]"
+            :data-testid="`action-field-${field}`"
+            :placeholder="field === '操作时刻' ? 'YYYY-MM-DD HH:MM，留默认取当前时刻' : `请输入${field}`"
+            :required="field === '测量值'"
+          />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="actionDialog.show = false">取消</button>
+          <button class="btn primary" data-testid="submit-action" type="submit" :disabled="submitting">
+            {{ submitting ? '提交中…' : '确认执行' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="noticeMessage" class="notice-bar" :class="noticeOk ? 'notice-ok' : 'notice-warn'" data-testid="action-notice">
+      <span>{{ noticeMessage }}</span>
+      <button class="link" type="button" @click="noticeMessage = ''">关闭</button>
     </div>
 
     <footer class="page-foot">
@@ -110,11 +151,27 @@ const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
+const noticeMessage = ref('')
+const noticeOk = ref(true)
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const submitting = ref(false)
+const actionDialog = ref<{ show: boolean; action: string; row: EntryRow | null }>({
+  show: false,
+  action: '',
+  row: null,
+})
+const actionValues = ref<Record<string, string>>({})
+const actionFields = computed(() => {
+  const action = actionDialog.value.action
+  return meta.actionForm?.[action] ?? []
+})
+const requiredFieldSet = computed(
+  () => new Set(meta.requiredFields ?? meta.fields.slice(0, 3)),
+)
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -157,6 +214,8 @@ async function submitCreate() {
     const result = await createEntry(meta.key, createValues.value)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
+    noticeOk.value = true
+    noticeMessage.value = result.message
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '登记失败'
@@ -165,14 +224,32 @@ async function submitCreate() {
   }
 }
 
-async function runAction(action: string, row: EntryRow) {
+function openAction(action: string, row: EntryRow) {
+  actionDialog.value = { show: true, action, row }
+  actionValues.value = Object.fromEntries(actionFields.value.map((field) => [field, '']))
+  errorMessage.value = ''
+}
+
+async function submitAction() {
+  const dialog = actionDialog.value
+  if (!dialog.row) return
+  submitting.value = true
   errorMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
-    if (!result.ok) throw new Error(result.message)
+    // 仅提交有值的字段，空操作时刻交由后端取当前时刻。
+    const values = Object.fromEntries(
+      Object.entries(actionValues.value).filter(([, value]) => value.trim() !== ''),
+    )
+    const result = await applyAction(meta.key, Number(dialog.row.id), dialog.action, values)
+    noticeOk.value = result.ok
+    noticeMessage.value = result.message
+    if (!result.ok) errorMessage.value = result.message
+    dialog.show = false
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  } finally {
+    submitting.value = false
   }
 }
 

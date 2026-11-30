@@ -1,0 +1,3 @@
+# tests/ 下端到端测试的附加依赖（应用本身只需要 requirements.txt）。
+# TestClient 基于 httpx 发起进程内 HTTP 请求。
+httpx==0.28.1

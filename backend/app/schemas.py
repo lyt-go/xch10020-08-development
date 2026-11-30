@@ -29,3 +29,5 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+    # 记录数据等动作需要随动作携带测量值、操作时刻等现场数据。
+    values: dict[str, Any] = Field(default_factory=dict)

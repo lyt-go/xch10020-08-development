@@ -31,17 +31,24 @@ class Store:
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
-    def edit(self, module):
+    def edit(self, *modules: str):
+        """跨模块写事务：一次 BEGIN IMMEDIATE 内读出全部相关模块，提交时整体写回。
+
+        事务期间对任一已登记模块的读取都返回事务内快照，保证核验逻辑看到的
+        仪器证书、停用记录与原位测试记录处于同一时刻，不会读到半截状态。
+        """
+        targets = modules or (next(iter(SEED_ROWS)),)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {module: self.read(db, module) for module in targets}
+            token = self.active.set((db, records))
             try:
                 yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                for module, rows in records.items():
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(rows, ensure_ascii=False), module),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -58,8 +65,11 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records = active
+            if module in records:
+                return records[module]
+            # 事务内只读引用未登记为写目标的模块（例如核验时读仪器标定）。
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
